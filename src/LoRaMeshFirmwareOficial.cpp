@@ -249,38 +249,30 @@ static RouteState routeState;
 
 // ===================== FILA DE FWD =======================
 
+// Fila FIFO do FreeRTOS (thread-safe por si so, dispensa mutex).
+// Produtor: taskRX (enqueue). Consumidor: taskPeriodic (process).
+// Como o atraso (50-300 ms) e curto, a cabeca da fila pode segurar as
+// seguintes por no maximo ~250 ms, o que e aceitavel.
 class FwdQueue {
 public:
   bool init() {
-    mutex = xSemaphoreCreateMutex();
-    return mutex != NULL;
+    queue = xQueueCreate(FWD_QUEUE_SIZE, sizeof(Entry));
+    return queue != NULL;
   }
 
   void enqueue(MeshMessage &msg, unsigned long sendAt) {
-    if (xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
-    for (uint8_t i = 0; i < FWD_QUEUE_SIZE; i++) {
-      if (!queue[i].active) {
-        queue[i] = { msg, sendAt, true };
-        xSemaphoreGive(mutex);
-        return;
-      }
+    Entry e = { msg, sendAt };
+    if (xQueueSend(queue, &e, 0) != pdTRUE) {
+      Serial.println("Fila de fwd cheia, descartando");
     }
-    xSemaphoreGive(mutex);
-    Serial.println("Fila de fwd cheia, descartando");
   }
 
   void process() {
-    if (xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
-    for (uint8_t i = 0; i < FWD_QUEUE_SIZE; i++) {
-      if (queue[i].active && (long)(millis() - queue[i].sendAt) >= 0) {
-        MeshMessage toSend = queue[i].msg;
-        queue[i].active = false;
-        xSemaphoreGive(mutex);
-        sendMessage(toSend);
-        return; // uma por vez para não segurar o mutex durante TX
-      }
-    }
-    xSemaphoreGive(mutex);
+    Entry e;
+    if (xQueuePeek(queue, &e, 0) != pdTRUE) return;      // fila vazia
+    if ((long)(millis() - e.sendAt) < 0) return;           // ainda nao e hora
+    if (xQueueReceive(queue, &e, 0) != pdTRUE) return;     // consumidor unico: nao deve falhar
+    sendMessage(e.msg);                                    // uma por vez
   }
 
 private:
@@ -288,10 +280,8 @@ private:
   struct Entry {
     MeshMessage   msg;
     unsigned long sendAt;
-    bool          active;
   };
-  Entry             queue[FWD_QUEUE_SIZE];
-  SemaphoreHandle_t mutex = NULL;
+  QueueHandle_t queue = NULL;
 };
 
 static FwdQueue fwdQueue;
@@ -349,7 +339,7 @@ void setup() {
     nextBeaconTime = millis() + random(1000, 5000);
   #else
     if (!routeState.init() || !fwdQueue.init()) {
-      Serial.println("FATAL: sem memoria para mutex");
+      Serial.println("FATAL: sem memoria para mutex/fila");
       while (1) vTaskDelay(pdMS_TO_TICKS(1000));
     }
     nextSensorTime = millis() + random(1000, SENSOR_INTERVAL_BASE);
@@ -458,7 +448,8 @@ static void handleData(MeshMessage &msg, int rssi_dbm) {
   //  sinal forte    → vizinhos do origem provavelmente já receberam (baixa prob)
   //  sinal fraco    → somos talvez o último elo confiável (alta prob)
   uint8_t fwdProb;
-  if (rssi_dbm > -50)                  fwdProb = 15;
+  if (rssi_dbm > -40)                  fwdProb = 0;
+  else if (rssi_dbm > -80)             fwdProb = 15;
   else if (rssi_dbm > RSSI_MIN_LEARN)  fwdProb = 30;
   else                                 fwdProb = 0;
 
